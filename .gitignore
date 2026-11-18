@@ -1,0 +1,27 @@
+# Binaries
+*.exe
+/coordinator
+/worker
+/serial
+/bin/
+
+# Test output & large local datasets
+testdata/output/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.cer
+*.pfx
+id_rsa
+id_ed25519
+credentials.json
+service-account*.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/settings.json
