@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -42,13 +43,20 @@ type TaskScheduler struct {
 	tasks        []*Task
 	byID         map[string]*Task
 	workerCounts map[string]int
+	notifyCh     chan struct{}
 }
 
 func NewTaskScheduler() *TaskScheduler {
 	return &TaskScheduler{
 		byID:         make(map[string]*Task),
 		workerCounts: make(map[string]int),
+		notifyCh:     make(chan struct{}),
 	}
+}
+
+func (s *TaskScheduler) broadcastLocked() {
+	close(s.notifyCh)
+	s.notifyCh = make(chan struct{})
 }
 
 func (s *TaskScheduler) LoadBatch(inputDir string, ops []string) (int, error) {
@@ -89,6 +97,7 @@ func (s *TaskScheduler) LoadBatch(inputDir string, ops []string) (int, error) {
 		s.tasks = append(s.tasks, task)
 		s.byID[id] = task
 	}
+	s.broadcastLocked()
 
 	return len(s.tasks), nil
 }
@@ -96,7 +105,10 @@ func (s *TaskScheduler) LoadBatch(inputDir string, ops []string) (int, error) {
 func (s *TaskScheduler) NextTask(workerID string) (*Task, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.nextPendingLocked(workerID)
+}
 
+func (s *TaskScheduler) nextPendingLocked(workerID string) (*Task, bool) {
 	for _, task := range s.tasks {
 		if task.Status == StatusPending {
 			task.Status = StatusRunning
@@ -108,6 +120,30 @@ func (s *TaskScheduler) NextTask(workerID string) (*Task, bool) {
 		}
 	}
 	return nil, false
+}
+
+// WaitNextTask blocks while tasks are still running on other workers so idle
+// workers can immediately pick up requeued tasks if another worker fails.
+func (s *TaskScheduler) WaitNextTask(ctx context.Context, workerID string) (*Task, bool) {
+	for {
+		s.mu.Lock()
+		if task, ok := s.nextPendingLocked(workerID); ok {
+			s.mu.Unlock()
+			return task, true
+		}
+		if s.isAllDoneLocked() || len(s.tasks) == 0 {
+			s.mu.Unlock()
+			return nil, false
+		}
+		ch := s.notifyCh
+		s.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-ch:
+		}
+	}
 }
 
 func (s *TaskScheduler) MarkDone(taskID, workerID string, durationMs int64) bool {
@@ -123,6 +159,26 @@ func (s *TaskScheduler) MarkDone(taskID, workerID string, durationMs int64) bool
 	task.AssignedTo = workerID
 	task.DurationMs = durationMs
 	s.workerCounts[workerID]++
+
+	if s.isAllDoneLocked() {
+		s.broadcastLocked()
+	}
+	return true
+}
+
+func (s *TaskScheduler) RequeueTask(taskID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	task, ok := s.byID[taskID]
+	if !ok || task.Status != StatusRunning {
+		return false
+	}
+
+	task.Status = StatusPending
+	task.AssignedTo = ""
+	task.StartedAt = time.Time{}
+	s.broadcastLocked()
 	return true
 }
 
@@ -139,13 +195,19 @@ func (s *TaskScheduler) RequeueWorkerTasks(workerID string) int {
 			requeued++
 		}
 	}
+	if requeued > 0 {
+		s.broadcastLocked()
+	}
 	return requeued
 }
 
 func (s *TaskScheduler) IsAllDone() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.isAllDoneLocked()
+}
 
+func (s *TaskScheduler) isAllDoneLocked() bool {
 	if len(s.tasks) == 0 {
 		return false
 	}
