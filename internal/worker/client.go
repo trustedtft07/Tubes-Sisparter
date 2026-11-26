@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"sisparter-imgproc/internal/imageproc"
@@ -61,6 +62,15 @@ func (c *WorkerClient) Run(ctx context.Context) error {
 	}
 	defer conn.Close()
 
+	runCtx, cancel := context.WithCancel(ctx)
+	stopClose := context.AfterFunc(runCtx, func() {
+		_ = conn.Close()
+	})
+	defer func() {
+		cancel()
+		stopClose()
+	}()
+
 	writeMu := &sync.Mutex{}
 	send := func(msg protocol.Message, payload []byte) error {
 		writeMu.Lock()
@@ -72,10 +82,16 @@ func (c *WorkerClient) Run(ctx context.Context) error {
 		Type:     protocol.MsgRegister,
 		WorkerID: c.cfg.WorkerID,
 	}, nil); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return fmt.Errorf("register with coordinator: %w", err)
 	}
 	ack, _, err := protocol.Decode(conn)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return fmt.Errorf("read registration acknowledgement: %w", err)
 	}
 	if ack.Type != protocol.MsgAck {
@@ -85,17 +101,16 @@ func (c *WorkerClient) Run(ctx context.Context) error {
 		return fmt.Errorf("registration rejected: %s", ack.Error)
 	}
 
-	runCtx, cancel := context.WithCancel(ctx)
-	stopClose := context.AfterFunc(runCtx, func() {
-		_ = conn.Close()
-	})
-	defer func() {
-		cancel()
-		stopClose()
-	}()
-
 	tasks := make(chan task, c.cfg.Concurrency)
 	errorsCh := make(chan error, 1)
+	var noTask atomic.Bool
+	var closeTasksOnce sync.Once
+	closeTasks := func() {
+		closeTasksOnce.Do(func() {
+			close(tasks)
+		})
+	}
+
 	var reportOnce sync.Once
 	reportError := func(err error) {
 		if err == nil {
@@ -110,14 +125,17 @@ func (c *WorkerClient) Run(ctx context.Context) error {
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
-		defer close(tasks)
+		defer closeTasks()
 		for {
 			msg, payload, err := protocol.Decode(conn)
 			if err != nil {
-				if runCtx.Err() == nil && !errors.Is(err, io.EOF) {
-					reportError(fmt.Errorf("read coordinator message: %w", err))
-				} else if runCtx.Err() == nil {
+				if noTask.Load() || runCtx.Err() != nil {
+					return
+				}
+				if errors.Is(err, io.EOF) {
 					reportError(errors.New("coordinator closed the connection"))
+				} else {
+					reportError(fmt.Errorf("read coordinator message: %w", err))
 				}
 				return
 			}
@@ -128,14 +146,19 @@ func (c *WorkerClient) Run(ctx context.Context) error {
 					reportError(errors.New("coordinator sent a task without an ID"))
 					return
 				}
+				if noTask.Load() {
+					continue
+				}
 				select {
 				case tasks <- task{message: msg, payload: payload}:
 				case <-runCtx.Done():
 					return
 				}
 			case protocol.MsgNoTask:
-				c.cfg.Logger.Printf("coordinator has no remaining tasks")
-				return
+				if noTask.CompareAndSwap(false, true) {
+					c.cfg.Logger.Printf("coordinator has no remaining tasks")
+					closeTasks()
+				}
 			case protocol.MsgAck:
 				if msg.Error != "" {
 					reportError(fmt.Errorf("coordinator rejected a request: %s", msg.Error))
@@ -148,6 +171,7 @@ func (c *WorkerClient) Run(ctx context.Context) error {
 		}
 	}()
 
+	hbCtx, cancelHB := context.WithCancel(runCtx)
 	heartbeatDone := make(chan struct{})
 	go func() {
 		defer close(heartbeatDone)
@@ -155,14 +179,14 @@ func (c *WorkerClient) Run(ctx context.Context) error {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-runCtx.Done():
+			case <-hbCtx.Done():
 				return
 			case <-ticker.C:
 				if err := send(protocol.Message{
 					Type:     protocol.MsgHeartbeat,
 					WorkerID: c.cfg.WorkerID,
 				}, nil); err != nil {
-					if runCtx.Err() == nil {
+					if hbCtx.Err() == nil && !noTask.Load() {
 						reportError(fmt.Errorf("send heartbeat: %w", err))
 					}
 					return
@@ -176,23 +200,31 @@ func (c *WorkerClient) Run(ctx context.Context) error {
 		pool.Add(1)
 		go func() {
 			defer pool.Done()
-			c.processTasks(runCtx, send, tasks, reportError)
+			c.processTasks(runCtx, send, tasks, &noTask, reportError)
 		}()
 	}
 	pool.Wait()
 
-	cancel()
-	_ = conn.Close()
-	<-readerDone
+	cancelHB()
 	<-heartbeatDone
+
+	if noTask.Load() && runCtx.Err() == nil {
+		// Half-close write side so the coordinator sees EOF cleanly while we drain trailing ACKs/NO_TASKs.
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
+		<-readerDone
+	} else {
+		cancel()
+		_ = conn.Close()
+		<-readerDone
+	}
 
 	select {
 	case err := <-errorsCh:
 		return err
 	default:
-	}
-	if ctx.Err() != nil {
-		return nil
 	}
 	return nil
 }
@@ -201,14 +233,18 @@ func (c *WorkerClient) processTasks(
 	ctx context.Context,
 	send func(protocol.Message, []byte) error,
 	tasks <-chan task,
+	noTask *atomic.Bool,
 	reportError func(error),
 ) {
 	for {
+		if noTask.Load() || ctx.Err() != nil {
+			return
+		}
 		if err := send(protocol.Message{
 			Type:     protocol.MsgRequestTask,
 			WorkerID: c.cfg.WorkerID,
 		}, nil); err != nil {
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && !noTask.Load() {
 				reportError(fmt.Errorf("request task: %w", err))
 			}
 			return
@@ -243,20 +279,21 @@ func (c *WorkerClient) processTasks(
 			return
 		}
 
+		elapsedMs := time.Since(started).Milliseconds()
 		if err := send(protocol.Message{
 			Type:       protocol.MsgSubmitResult,
 			WorkerID:   c.cfg.WorkerID,
 			TaskID:     current.message.TaskID,
 			Filename:   current.message.Filename,
-			DurationMs: time.Since(started).Milliseconds(),
+			DurationMs: elapsedMs,
 		}, output); err != nil {
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && !noTask.Load() {
 				reportError(fmt.Errorf("submit result for %s: %w", current.message.TaskID, err))
 			}
 			return
 		}
 		c.cfg.Logger.Printf("task %s (%s) processed in %dms",
-			current.message.TaskID, current.message.Filename, time.Since(started).Milliseconds())
+			current.message.TaskID, current.message.Filename, elapsedMs)
 	}
 }
 

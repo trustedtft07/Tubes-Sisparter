@@ -162,10 +162,14 @@ func (s *CoordinatorServer) Stop() error {
 
 func (s *CoordinatorServer) HandleConnection(parentCtx context.Context, conn net.Conn) {
 	connCtx, cancelConn := context.WithCancel(parentCtx)
+	stopClose := context.AfterFunc(connCtx, func() {
+		_ = conn.Close()
+	})
 	var dispatchWG sync.WaitGroup
 
 	defer func() {
 		cancelConn()
+		stopClose()
 		dispatchWG.Wait()
 		_ = conn.Close()
 	}()
