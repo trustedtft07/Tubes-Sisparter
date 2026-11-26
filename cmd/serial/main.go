@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -10,12 +9,13 @@ import (
 	"time"
 
 	"sisparter-imgproc/internal/coordinator"
+	"sisparter-imgproc/internal/imageproc"
 )
 
 func main() {
 	inputDir := flag.String("input", "./testdata/input", "directory containing input images")
 	outputDir := flag.String("output", "./testdata/output_serial", "directory to write processed images")
-	opsFlag := flag.String("ops", "resize,grayscale", "comma-separated image operations")
+	opsFlag := flag.String("ops", "grayscale", "comma-separated image operations")
 	flag.Parse()
 
 	var ops []string
@@ -25,10 +25,7 @@ func main() {
 		}
 	}
 
-	// Replace this stub with imageproc.ProcessBytes once internal/imageproc/processor.go is merged.
-	runner, err := coordinator.NewSerialRunner(func(_ []byte, _ []string) ([]byte, error) {
-		return nil, errors.New("imageproc.ProcessBytes is not wired yet; merge feat/worker first")
-	})
+	runner, err := coordinator.NewSerialRunner(imageproc.ProcessBytes)
 	if err != nil {
 		log.Fatalf("init serial runner: %v", err)
 	}
